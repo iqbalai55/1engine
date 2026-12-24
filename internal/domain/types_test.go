@@ -13,9 +13,43 @@ func TestPackagesHaveFixedCreditAndIDRValues(t *testing.T) {
 		if err != nil || got != expected {
 			t.Fatalf("package %d = %#v, %v; want %#v", size, got, err, expected)
 		}
+		if got.USDCents() != int64(size)*100 {
+			t.Fatalf("package %d USDCents = %d, want %d", size, got.USDCents(), int64(size)*100)
+		}
+		if got.IsCustom() {
+			t.Fatalf("preset package %d marked custom", size)
+		}
 	}
 	if _, err := PackageFor(25); !errors.Is(err, ErrInvalidPackage) {
 		t.Fatalf("unsupported package error = %v", err)
+	}
+}
+
+func TestCustomPackagesConvertIDRToCreditsAndUSDCents(t *testing.T) {
+	for _, tc := range []struct {
+		amount  IDR
+		credits CreditMicros
+		cents   int64
+	}{
+		{18_000, 1_000_000, 100},
+		{20_000, 1_111_111, 111},
+		{18_000_000, 1_000_000_000, 100_000},
+	} {
+		got, err := CustomPackage(tc.amount)
+		if err != nil {
+			t.Fatalf("CustomPackage(%d): %v", tc.amount, err)
+		}
+		if got.Size != 0 || !got.IsCustom() || got.Credits != tc.credits || got.Amount != tc.amount {
+			t.Fatalf("CustomPackage(%d) = %#v, want credits %d", tc.amount, got, tc.credits)
+		}
+		if cents := got.USDCents(); cents != tc.cents {
+			t.Fatalf("CustomPackage(%d) USDCents = %d, want %d", tc.amount, cents, tc.cents)
+		}
+	}
+	for _, amount := range []IDR{17_999, 18_000_001} {
+		if _, err := CustomPackage(amount); !errors.Is(err, ErrInvalidAmount) {
+			t.Fatalf("CustomPackage(%d) error = %v, want %v", amount, err, ErrInvalidAmount)
+		}
 	}
 }
 

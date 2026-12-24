@@ -183,6 +183,21 @@ func (s *Service) CreateWithMethod(ctx context.Context, tenant domain.TenantID, 
 	if err != nil {
 		return PurchaseView{}, err
 	}
+	return s.createCheckout(ctx, tenant, pkg, method)
+}
+
+func (s *Service) CreateCustomWithMethod(ctx context.Context, tenant domain.TenantID, amount domain.IDR, method domain.PaymentMethod) (PurchaseView, error) {
+	if !method.Valid() {
+		return PurchaseView{}, ErrUnsupportedPaymentMethod
+	}
+	pkg, err := domain.CustomPackage(amount)
+	if err != nil {
+		return PurchaseView{}, err
+	}
+	return s.createCheckout(ctx, tenant, pkg, method)
+}
+
+func (s *Service) createCheckout(ctx context.Context, tenant domain.TenantID, pkg domain.Package, method domain.PaymentMethod) (PurchaseView, error) {
 	if method == domain.PaymentCreem && !s.Creem.Configured() {
 		return PurchaseView{}, ErrPaymentNotConfigured
 	}
@@ -196,12 +211,17 @@ func (s *Service) CreateWithMethod(ctx context.Context, tenant domain.TenantID, 
 	if err != nil {
 		return PurchaseView{}, err
 	}
+	var priceCents int64
+	var creemPriceCents any
 	if method == domain.PaymentCreem {
-		priceCents := pkg.USDCents()
-		err = s.DB.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url,payment_method,creem_price_cents) VALUES($1,$2,$3,$4,$5,'pending','creem',$6) RETURNING id`, string(tenant), int64(pkg.Size), int64(pkg.Credits), int64(pkg.Amount), order, priceCents).Scan(&id)
-		if err != nil {
-			return PurchaseView{}, err
-		}
+		priceCents = pkg.USDCents()
+		creemPriceCents = priceCents
+	}
+	err = s.DB.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url,payment_method,creem_price_cents) VALUES($1,$2,$3,$4,$5,'pending',$6,$7) RETURNING id`, string(tenant), int64(pkg.Size), int64(pkg.Credits), int64(pkg.Amount), order, string(method), creemPriceCents).Scan(&id)
+	if err != nil {
+		return PurchaseView{}, err
+	}
+	if method == domain.PaymentCreem {
 		result, err := s.Creem.CreateCheckout(ctx, string(id), order, email, priceCents)
 		if err != nil {
 			_, _ = s.DB.Exec(ctx, `UPDATE purchases SET snap_redirect_url='unavailable',updated_at=now() WHERE id=$1`, string(id))
@@ -211,10 +231,6 @@ func (s *Service) CreateWithMethod(ctx context.Context, tenant domain.TenantID, 
 			return PurchaseView{}, err
 		}
 		return PurchaseView{ID: id, OrderID: order, Credits: pkg.Credits, Amount: pkg.Amount, RedirectURL: result.CheckoutURL, State: domain.PurchasePending, PaymentMethod: domain.PaymentCreem, Currency: domain.PaymentCreem.Currency(), PaymentAmountMinor: priceCents}, nil
-	}
-	err = s.DB.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url) VALUES($1,$2,$3,$4,$5,'pending') RETURNING id`, string(tenant), int64(pkg.Size), int64(pkg.Credits), int64(pkg.Amount), order).Scan(&id)
-	if err != nil {
-		return PurchaseView{}, err
 	}
 	result, err := s.Snap.Create(ctx, order, email, pkg.Amount)
 	if err != nil {

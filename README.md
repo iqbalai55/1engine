@@ -32,7 +32,7 @@ with a `creem_test_` API key for testing. Leave all five `CREEM_*` variables emp
 Creem disabled. Register the Creem webhook endpoint at
 `https://<backend-domain>/v1/payments/creem/notification`.
 
-The service applies pending migrations at startup. The backend is organized as a modular monolith around identity, tenancy, API keys, ledger, payments, compute, pricing, and dstack contexts. Each context owns its rules and persistence. HTTP handlers and server workers call context operations without issuing SQL. Cross-context operations pass the same transaction where one business action must update multiple contexts atomically. PostgreSQL adapters remain in the context packages, and `internal/store` owns connections, transaction query types, and migrations. The configured listener still needs a TLS-terminating reverse proxy.
+The service applies pending migrations at startup. A custom IDR top-up uses `amount_idr` from Rp 18.000 to Rp 18.000.000 and converts at IDR 18.000 per credit rounded to 6 credit micros. Creem charges the USD cent equivalent rounded to the nearest cent. The backend is organized as a modular monolith around identity, tenancy, API keys, ledger, payments, compute, pricing, and dstack contexts. Each context owns its rules and persistence. HTTP handlers and server workers call context operations without issuing SQL. Cross-context operations pass the same transaction where one business action must update multiple contexts atomically. PostgreSQL adapters remain in the context packages, and `internal/store` owns connections, transaction query types, and migrations. The configured listener still needs a TLS-terminating reverse proxy.
 
 ## Bootstrap the provider account
 
@@ -88,7 +88,7 @@ The dstack observation worker records instance runtime intervals and charges eac
 - `POST /v1/api-keys`, `POST /v1/api-keys/{id}/rotate`, and `DELETE /v1/api-keys/{id}` manage customer keys.
 - `GET /v1/ssh-keys`, `POST /v1/ssh-keys`, and `DELETE /v1/ssh-keys/{id}` register and revoke the public keys used for run SSH.
 - `GET /v1/runs/{name}/ssh` returns the proxied SSH command for a running run. Customers reach their own container, never the GPU host.
-- `POST /v1/credit-purchases` creates a fixed-package checkout through Midtrans Snap by default, or Creem when `payment_method` is `creem`. Credits are granted only after a verified settlement.
+- `POST /v1/credit-purchases` creates a fixed-package checkout through Midtrans Snap by default, or Creem when `payment_method` is `creem`. Send `package_credits` for a fixed package, or `amount_idr` for a custom top-up from Rp 18.000 to Rp 18.000.000. Credits are granted only after a verified settlement.
 - `POST /v1/payments/midtrans/notification` and `POST /v1/payments/creem/notification` receive payment webhooks.
 - `/v1/api/*` proxies allowlisted customer compute operations. Global and admin operations remain blocked.
 - `/v1/provider/*` requires the provider account bootstrapped by the CLI.

@@ -679,6 +679,7 @@ func (s *Server) runSSH(c *gin.Context) {
 func (s *Server) createPurchase(c *gin.Context) {
 	var req struct {
 		Package       domain.PackageSize `json:"package_credits"`
+		AmountIDR     domain.IDR         `json:"amount_idr"`
 		PaymentMethod string             `json:"payment_method"`
 	}
 	if err := decode(c, &req); err != nil {
@@ -690,20 +691,30 @@ func (s *Server) createPurchase(c *gin.Context) {
 		respondError(c, http.StatusForbidden, errors.New("provider account has no customer tenant"))
 		return
 	}
+	if req.Package != 0 && req.AmountIDR != 0 {
+		respondError(c, http.StatusBadRequest, errors.New("provide either package_credits or amount_idr"))
+		return
+	}
 	method := domain.PaymentMethod(req.PaymentMethod)
 	if req.PaymentMethod == "" {
 		method = domain.PaymentMidtrans
 	}
-	purchase, err := s.Payments.CreateWithMethod(c, p.TenantID, req.Package, method)
+	var purchase payments.PurchaseView
+	var err error
+	if req.AmountIDR != 0 {
+		purchase, err = s.Payments.CreateCustomWithMethod(c, p.TenantID, req.AmountIDR, method)
+	} else {
+		purchase, err = s.Payments.CreateWithMethod(c, p.TenantID, req.Package, method)
+	}
 	if err != nil {
-		status := http.StatusBadGateway
 		switch {
-		case errors.Is(err, payments.ErrUnsupportedPaymentMethod), errors.Is(err, domain.ErrInvalidPackage):
-			status = http.StatusBadRequest
+		case errors.Is(err, payments.ErrUnsupportedPaymentMethod), errors.Is(err, domain.ErrInvalidPackage), errors.Is(err, domain.ErrInvalidAmount):
+			respondError(c, http.StatusBadRequest, err)
 		case errors.Is(err, payments.ErrPaymentNotConfigured):
-			status = http.StatusServiceUnavailable
+			respondError(c, http.StatusServiceUnavailable, err)
+		default:
+			respondError(c, http.StatusBadGateway, errors.New("payment checkout failed"))
 		}
-		respondError(c, status, err)
 		return
 	}
 	c.JSON(201, purchase)

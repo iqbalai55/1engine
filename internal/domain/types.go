@@ -19,9 +19,12 @@ type PackageSize uint32
 type PaymentMethod string
 
 const (
-	CreditPerUSD CreditMicros = 1_000_000
-	IDRPerCredit IDR          = 18_000
-	MaxMarkupBPS MarkupBPS    = 10_000
+	CreditPerUSD    CreditMicros = 1_000_000
+	IDRPerCredit    IDR          = 18_000
+	IDRPerUSDCent   IDR          = 180
+	MinCustomAmount IDR          = 18_000
+	MaxCustomAmount IDR          = 18_000_000
+	MaxMarkupBPS    MarkupBPS    = 10_000
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 
 var (
 	ErrInvalidPackage      = errors.New("unsupported credit package")
+	ErrInvalidAmount       = errors.New("invalid top-up amount")
 	ErrInsufficientCredits = errors.New("compute requires a positive credit balance")
 	ErrPriceUnverified     = errors.New("compute price is missing or unverified")
 	ErrTenantUnavailable   = errors.New("tenant is not ready for compute")
@@ -44,7 +48,11 @@ type Package struct {
 }
 
 func (p Package) USDCents() int64 {
-	return int64(p.Size) * 100
+	return (int64(p.Amount) + int64(IDRPerUSDCent)/2) / int64(IDRPerUSDCent)
+}
+
+func (p Package) IsCustom() bool {
+	return p.Size == 0
 }
 
 func (m PaymentMethod) Valid() bool {
@@ -70,6 +78,14 @@ func PackageFor(size PackageSize) (Package, error) {
 		return Package{}, ErrInvalidPackage
 	}
 	return p, nil
+}
+
+func CustomPackage(amount IDR) (Package, error) {
+	if amount < MinCustomAmount || amount > MaxCustomAmount {
+		return Package{}, ErrInvalidAmount
+	}
+	credits := (int64(amount)*int64(CreditPerUSD) + int64(IDRPerCredit)/2) / int64(IDRPerCredit)
+	return Package{Credits: CreditMicros(credits), Amount: amount}, nil
 }
 
 type TenantState string

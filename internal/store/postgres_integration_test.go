@@ -293,6 +293,105 @@ func TestGoogleSignInRollsBackUserAndTenantWhenCreditAccountOpeningFails(t *test
 	}
 }
 
+func TestCreemWebhookSettlesCustomAmountIdempotently(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_DATABASE_URL is unset")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	nonce, _, err := identity.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user, tenant string
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO users(email,password_hash,email_verified_at) VALUES($1,'test',now()) RETURNING id`, fmt.Sprintf("creem-custom-integration-%d-%s@example.test", os.Getpid(), nonce)).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO tenants(owner_user_id,dstack_username,dstack_project,state) VALUES($1,$2,$3,'ready') RETURNING id`, user, "creem-custom-integration-user-"+user, "creem-custom-integration-project-"+user).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO credit_accounts(tenant_id) VALUES($1)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM payment_observations WHERE purchase_id IN (SELECT id FROM purchases WHERE tenant_id=$1)`, tenant)
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM purchases WHERE tenant_id=$1`, tenant)
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM credit_entries WHERE tenant_id=$1`, tenant)
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM credit_accounts WHERE tenant_id=$1`, tenant)
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM tenants WHERE id=$1`, tenant)
+		_, _ = db.Pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, user)
+	}()
+	orderID := "integration-creem-custom-" + nonce
+	checkoutID := "ch_integration_custom_" + nonce
+	var purchaseID string
+	if err := db.Pool.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url,payment_method,creem_price_cents,creem_checkout_id) VALUES($1,0,1111111,20000,$2,'pending','creem',111,$3) RETURNING id`, tenant, orderID, checkoutID).Scan(&purchaseID); err != nil {
+		t.Fatal(err)
+	}
+	ledgerService := ledger.Service{DB: db.Pool}
+	const secret = "integration-creem-secret"
+	paymentService := payments.Service{
+		DB:     db.Pool,
+		Ledger: &ledgerService,
+		Creem:  payments.CreemClient{Config: payments.CreemConfig{WebhookSecret: secret}},
+	}
+	raw, err := json.Marshal(map[string]any{
+		"eventType": "checkout.completed",
+		"object": map[string]any{
+			"id":         checkoutID,
+			"status":     "completed",
+			"request_id": purchaseID,
+			"metadata":   map[string]any{"purchase_id": purchaseID, "order_id": orderID},
+			"order":      map[string]any{"status": "paid", "currency": "USD", "amount": 111},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(raw)
+	signature := hex.EncodeToString(mac.Sum(nil))
+	for i := 0; i < 2; i++ {
+		if err := paymentService.ObserveCreemNotification(ctx, raw, signature); err != nil {
+			t.Fatalf("Creem custom notification %d failed: %v", i+1, err)
+		}
+	}
+	var balance domain.CreditMicros
+	if err := db.Pool.QueryRow(ctx, `SELECT balance_micros FROM credit_accounts WHERE tenant_id=$1`, tenant).Scan(&balance); err != nil {
+		t.Fatal(err)
+	}
+	if balance != 1_111_111 {
+		t.Fatalf("balance after duplicate custom Creem settlement = %d, want 1111111", balance)
+	}
+	var entries, observations int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM credit_entries WHERE tenant_id=$1 AND source=$2`, tenant, purchaseID).Scan(&entries); err != nil {
+		t.Fatal(err)
+	}
+	if entries != 1 {
+		t.Fatalf("custom Creem settlement produced %d ledger entries, want one", entries)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM payment_observations WHERE purchase_id=$1 AND source='creem'`, purchaseID).Scan(&observations); err != nil {
+		t.Fatal(err)
+	}
+	if observations != 1 {
+		t.Fatalf("custom Creem settlement produced %d observations, want one", observations)
+	}
+	var state string
+	if err := db.Pool.QueryRow(ctx, `SELECT state FROM purchases WHERE id=$1`, purchaseID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "settlement" {
+		t.Fatalf("custom Creem purchase state = %q, want settlement", state)
+	}
+}
+
 func TestCreemWebhookSettlesPurchaseIdempotently(t *testing.T) {
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
