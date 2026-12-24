@@ -65,23 +65,29 @@ type Notification struct {
 	RefundedAmount    string `json:"refund_amount"`
 }
 type PurchaseView struct {
-	ID          domain.PurchaseID    `json:"id"`
-	OrderID     string               `json:"order_id"`
-	Credits     domain.CreditMicros  `json:"credits_micros"`
-	Amount      domain.IDR           `json:"amount_idr"`
-	RedirectURL string               `json:"redirect_url"`
-	State       domain.PurchaseState `json:"state"`
+	ID                 domain.PurchaseID    `json:"id"`
+	OrderID            string               `json:"order_id"`
+	Credits            domain.CreditMicros  `json:"credits_micros"`
+	Amount             domain.IDR           `json:"amount_idr"`
+	RedirectURL        string               `json:"redirect_url"`
+	State              domain.PurchaseState `json:"state"`
+	PaymentMethod      domain.PaymentMethod `json:"payment_method"`
+	Currency           string               `json:"currency"`
+	PaymentAmountMinor int64                `json:"payment_amount_minor"`
 }
 
 type PurchaseSummary struct {
-	ID       string    `json:"id"`
-	Order    string    `json:"order_id"`
-	Package  int       `json:"package_credits"`
-	Credits  int64     `json:"credit_micros"`
-	Amount   int64     `json:"amount_idr"`
-	State    string    `json:"state"`
-	Redirect string    `json:"redirect_url"`
-	Created  time.Time `json:"created_at"`
+	ID                 string               `json:"id"`
+	Order              string               `json:"order_id"`
+	Package            int                  `json:"package_credits"`
+	Credits            int64                `json:"credit_micros"`
+	Amount             int64                `json:"amount_idr"`
+	State              string               `json:"state"`
+	Redirect           string               `json:"redirect_url"`
+	Created            time.Time            `json:"created_at"`
+	PaymentMethod      domain.PaymentMethod `json:"payment_method"`
+	Currency           string               `json:"currency"`
+	PaymentAmountMinor int64                `json:"payment_amount_minor"`
 }
 type Service struct {
 	DB     *pgxpool.Pool
@@ -89,13 +95,14 @@ type Service struct {
 		PostPurchaseInTx(context.Context, store.Querier, domain.TenantID, domain.CreditMicros, string, string, []byte) error
 		PostReversalInTx(context.Context, store.Querier, domain.TenantID, domain.CreditMicros, string, string, []byte) error
 	}
-	Snap SnapClient
+	Snap  SnapClient
+	Creem CreemClient
 }
 
 var ErrStatusNotFound = errors.New("Midtrans purchase status not found")
 
 func (s *Service) ListPurchases(ctx context.Context, tenant domain.TenantID, limit int) ([]PurchaseSummary, error) {
-	rows, err := s.DB.Query(ctx, `SELECT id,order_id,package_size,credit_micros,amount_idr,state,snap_redirect_url,created_at FROM purchases WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT $2`, string(tenant), limit)
+	rows, err := s.DB.Query(ctx, `SELECT id,order_id,package_size,credit_micros,amount_idr,state,CASE WHEN payment_method='creem' THEN COALESCE(creem_checkout_url,snap_redirect_url) ELSE snap_redirect_url END,payment_method,COALESCE(creem_price_cents,0),created_at FROM purchases WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT $2`, string(tenant), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +110,17 @@ func (s *Service) ListPurchases(ctx context.Context, tenant domain.TenantID, lim
 	var purchases []PurchaseSummary
 	for rows.Next() {
 		var purchase PurchaseSummary
-		if err := rows.Scan(&purchase.ID, &purchase.Order, &purchase.Package, &purchase.Credits, &purchase.Amount, &purchase.State, &purchase.Redirect, &purchase.Created); err != nil {
+		var paymentMethod string
+		var creemPriceCents int64
+		if err := rows.Scan(&purchase.ID, &purchase.Order, &purchase.Package, &purchase.Credits, &purchase.Amount, &purchase.State, &purchase.Redirect, &paymentMethod, &creemPriceCents, &purchase.Created); err != nil {
 			return nil, err
+		}
+		purchase.PaymentMethod = domain.PaymentMethod(paymentMethod)
+		purchase.Currency = purchase.PaymentMethod.Currency()
+		if purchase.PaymentMethod == domain.PaymentCreem {
+			purchase.PaymentAmountMinor = creemPriceCents
+		} else {
+			purchase.PaymentAmountMinor = purchase.Amount
 		}
 		purchases = append(purchases, purchase)
 	}
@@ -156,9 +172,19 @@ func NewOrderID() (string, error) {
 var randRead = rand.Read
 
 func (s *Service) Create(ctx context.Context, tenant domain.TenantID, size domain.PackageSize) (PurchaseView, error) {
+	return s.CreateWithMethod(ctx, tenant, size, domain.PaymentMidtrans)
+}
+
+func (s *Service) CreateWithMethod(ctx context.Context, tenant domain.TenantID, size domain.PackageSize, method domain.PaymentMethod) (PurchaseView, error) {
+	if !method.Valid() {
+		return PurchaseView{}, ErrUnsupportedPaymentMethod
+	}
 	pkg, err := domain.PackageFor(size)
 	if err != nil {
 		return PurchaseView{}, err
+	}
+	if method == domain.PaymentCreem && !s.Creem.Configured() {
+		return PurchaseView{}, ErrPaymentNotConfigured
 	}
 	order, err := NewOrderID()
 	if err != nil {
@@ -169,6 +195,22 @@ func (s *Service) Create(ctx context.Context, tenant domain.TenantID, size domai
 	err = s.DB.QueryRow(ctx, `SELECT u.email FROM users u JOIN tenants t ON t.owner_user_id=u.id WHERE t.id=$1`, string(tenant)).Scan(&email)
 	if err != nil {
 		return PurchaseView{}, err
+	}
+	if method == domain.PaymentCreem {
+		priceCents := pkg.USDCents()
+		err = s.DB.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url,payment_method,creem_price_cents) VALUES($1,$2,$3,$4,$5,'pending','creem',$6) RETURNING id`, string(tenant), int64(pkg.Size), int64(pkg.Credits), int64(pkg.Amount), order, priceCents).Scan(&id)
+		if err != nil {
+			return PurchaseView{}, err
+		}
+		result, err := s.Creem.CreateCheckout(ctx, string(id), order, email, priceCents)
+		if err != nil {
+			_, _ = s.DB.Exec(ctx, `UPDATE purchases SET snap_redirect_url='unavailable',updated_at=now() WHERE id=$1`, string(id))
+			return PurchaseView{}, err
+		}
+		if _, err = s.DB.Exec(ctx, `UPDATE purchases SET creem_checkout_id=$2,creem_checkout_url=$3,updated_at=now() WHERE id=$1`, string(id), result.ID, result.CheckoutURL); err != nil {
+			return PurchaseView{}, err
+		}
+		return PurchaseView{ID: id, OrderID: order, Credits: pkg.Credits, Amount: pkg.Amount, RedirectURL: result.CheckoutURL, State: domain.PurchasePending, PaymentMethod: domain.PaymentCreem, Currency: domain.PaymentCreem.Currency(), PaymentAmountMinor: priceCents}, nil
 	}
 	err = s.DB.QueryRow(ctx, `INSERT INTO purchases(tenant_id,package_size,credit_micros,amount_idr,order_id,snap_redirect_url) VALUES($1,$2,$3,$4,$5,'pending') RETURNING id`, string(tenant), int64(pkg.Size), int64(pkg.Credits), int64(pkg.Amount), order).Scan(&id)
 	if err != nil {
@@ -182,7 +224,7 @@ func (s *Service) Create(ctx context.Context, tenant domain.TenantID, size domai
 	if _, err = s.DB.Exec(ctx, `UPDATE purchases SET snap_redirect_url=$2,updated_at=now() WHERE id=$1`, string(id), result.RedirectURL); err != nil {
 		return PurchaseView{}, err
 	}
-	return PurchaseView{ID: id, OrderID: order, Credits: pkg.Credits, Amount: pkg.Amount, RedirectURL: result.RedirectURL, State: domain.PurchasePending}, nil
+	return PurchaseView{ID: id, OrderID: order, Credits: pkg.Credits, Amount: pkg.Amount, RedirectURL: result.RedirectURL, State: domain.PurchasePending, PaymentMethod: domain.PaymentMidtrans, Currency: domain.PaymentMidtrans.Currency(), PaymentAmountMinor: int64(pkg.Amount)}, nil
 }
 
 func ValidSignature(n Notification, serverKey string) bool {
@@ -328,7 +370,7 @@ func (s *Service) ReconcileOpen(ctx context.Context, limit int) error {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.DB.Query(ctx, `SELECT order_id,amount_idr FROM purchases WHERE state='pending' ORDER BY created_at LIMIT $1`, limit)
+	rows, err := s.DB.Query(ctx, `SELECT order_id,amount_idr FROM purchases WHERE state='pending' AND payment_method='midtrans' ORDER BY created_at LIMIT $1`, limit)
 	if err != nil {
 		return err
 	}

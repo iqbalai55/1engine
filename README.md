@@ -22,6 +22,16 @@ reports for that instance, as dstack does, so provider and instance-type prices 
 
 To run the backend with a self-hosted dstack server and PostgreSQL in Docker, use [`deploy/README.md`](deploy/README.md).
 
+### Optional Creem checkout
+
+Credit purchases use Midtrans by default. To also accept card payments through Creem, set
+`CREEM_API_KEY`, `CREEM_WEBHOOK_SECRET`, and `CREEM_TOPUP_PRODUCT_ID`. `CREEM_API_URL`
+defaults to `https://api.creem.io`, and `CREEM_SUCCESS_URL` defaults to
+`<PUBLIC_BASE_URL>/dashboard/user/billing?payment=success`. Use `https://test-api.creem.io`
+with a `creem_test_` API key for testing. Leave all five `CREEM_*` variables empty to keep
+Creem disabled. Register the Creem webhook endpoint at
+`https://<backend-domain>/v1/payments/creem/notification`.
+
 The service applies pending migrations at startup. The backend is organized as a modular monolith around identity, tenancy, API keys, ledger, payments, compute, pricing, and dstack contexts. Each context owns its rules and persistence. HTTP handlers and server workers call context operations without issuing SQL. Cross-context operations pass the same transaction where one business action must update multiple contexts atomically. PostgreSQL adapters remain in the context packages, and `internal/store` owns connections, transaction query types, and migrations. The configured listener still needs a TLS-terminating reverse proxy.
 
 ## Bootstrap the provider account
@@ -78,6 +88,7 @@ The dstack observation worker records instance runtime intervals and charges eac
 - `POST /v1/api-keys`, `POST /v1/api-keys/{id}/rotate`, and `DELETE /v1/api-keys/{id}` manage customer keys.
 - `GET /v1/ssh-keys`, `POST /v1/ssh-keys`, and `DELETE /v1/ssh-keys/{id}` register and revoke the public keys used for run SSH.
 - `GET /v1/runs/{name}/ssh` returns the proxied SSH command for a running run. Customers reach their own container, never the GPU host.
-- `POST /v1/credit-purchases` creates a fixed-package Snap checkout. Credits are granted only after a verified settlement.
+- `POST /v1/credit-purchases` creates a fixed-package checkout through Midtrans Snap by default, or Creem when `payment_method` is `creem`. Credits are granted only after a verified settlement.
+- `POST /v1/payments/midtrans/notification` and `POST /v1/payments/creem/notification` receive payment webhooks.
 - `/v1/api/*` proxies allowlisted customer compute operations. Global and admin operations remain blocked.
 - `/v1/provider/*` requires the provider account bootstrapped by the CLI.

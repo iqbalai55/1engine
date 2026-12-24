@@ -48,7 +48,8 @@ func main() {
 	googleOAuth := identity.NewGoogleOAuthClient(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURL)
 	identityService := &identity.Service{DB: db.Pool, Google: googleOAuth, Tenants: tenantService, Accounts: ledgerService, SessionTTL: 24 * time.Hour, SessionSecret: cfg.SessionSecret}
 	snap := payments.SnapClient{Config: payments.SnapConfig{ServerKey: cfg.MidtransServerKey, ClientKey: cfg.MidtransClientKey, BaseURL: cfg.MidtransBaseURL, StatusURL: cfg.MidtransStatusURL, Environment: cfg.MidtransEnvironment, PublicBaseURL: cfg.PublicBaseURL}}
-	paymentService := &payments.Service{DB: db.Pool, Ledger: ledgerService, Snap: snap}
+	creem := payments.CreemClient{Config: payments.CreemConfig{APIKey: cfg.CreemAPIKey, WebhookSecret: cfg.CreemWebhookSecret, ProductID: cfg.CreemProductID, APIURL: cfg.CreemAPIURL, SuccessURL: cfg.CreemSuccessURL}}
+	paymentService := &payments.Service{DB: db.Pool, Ledger: ledgerService, Snap: snap, Creem: creem}
 	proxy := dstack.NewProxy(cfg.DStackURL, tenantService, cfg.EncryptionKey, ledgerService)
 	proxy.Backends = providerBackends
 	provisioner := &dstack.Provisioner{Identity: identityService, Admin: dstack.AdminClient{BaseURL: cfg.DStackURL, Token: cfg.DStackAdminToken}, Tenant: tenantService, Backends: providerBackends, EncryptionKey: cfg.EncryptionKey, KeyVersion: "v1"}

@@ -29,6 +29,11 @@ type Config struct {
 	GoogleClientID       string
 	GoogleClientSecret   string
 	GoogleRedirectURL    string
+	CreemAPIKey          string
+	CreemWebhookSecret   string
+	CreemProductID       string
+	CreemAPIURL          string
+	CreemSuccessURL      string
 }
 
 func Load() (Config, error) {
@@ -52,6 +57,11 @@ func Load() (Config, error) {
 		GoogleClientID:       os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret:   os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleRedirectURL:    os.Getenv("GOOGLE_REDIRECT_URL"),
+		CreemAPIKey:          os.Getenv("CREEM_API_KEY"),
+		CreemWebhookSecret:   os.Getenv("CREEM_WEBHOOK_SECRET"),
+		CreemProductID:       os.Getenv("CREEM_TOPUP_PRODUCT_ID"),
+		CreemAPIURL:          os.Getenv("CREEM_API_URL"),
+		CreemSuccessURL:      os.Getenv("CREEM_SUCCESS_URL"),
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = ":8080"
@@ -119,6 +129,46 @@ func Load() (Config, error) {
 	publicURL, err := url.Parse(cfg.PublicBaseURL)
 	if err != nil || publicURL.Host == "" {
 		return Config{}, errors.New("PUBLIC_BASE_URL must be an absolute HTTPS URL")
+	}
+	creemConfigured := cfg.CreemAPIKey != "" || cfg.CreemWebhookSecret != "" || cfg.CreemProductID != "" || cfg.CreemAPIURL != "" || cfg.CreemSuccessURL != ""
+	if creemConfigured {
+		for _, required := range []struct {
+			name  string
+			value string
+		}{
+			{"CREEM_API_KEY", cfg.CreemAPIKey},
+			{"CREEM_WEBHOOK_SECRET", cfg.CreemWebhookSecret},
+			{"CREEM_TOPUP_PRODUCT_ID", cfg.CreemProductID},
+		} {
+			if required.value == "" {
+				return Config{}, errors.New(required.name + " is required")
+			}
+		}
+		if cfg.CreemAPIURL == "" {
+			cfg.CreemAPIURL = "https://api.creem.io"
+		}
+		if cfg.CreemSuccessURL == "" {
+			cfg.CreemSuccessURL = strings.TrimRight(cfg.PublicBaseURL, "/") + "/dashboard/user/billing?payment=success"
+		}
+		for _, check := range []struct {
+			name  string
+			value string
+		}{
+			{"CREEM_API_URL", cfg.CreemAPIURL},
+			{"CREEM_SUCCESS_URL", cfg.CreemSuccessURL},
+		} {
+			parsed, err := url.Parse(check.value)
+			if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+				return Config{}, errors.New(check.name + " must be an HTTPS URL")
+			}
+		}
+		creemAPIURL := strings.TrimRight(cfg.CreemAPIURL, "/")
+		if creemAPIURL == "https://test-api.creem.io" && !strings.HasPrefix(cfg.CreemAPIKey, "creem_test_") {
+			return Config{}, errors.New("CREEM_API_KEY must use the creem_test_ prefix for the Creem test API")
+		}
+		if creemAPIURL == "https://api.creem.io" && strings.HasPrefix(cfg.CreemAPIKey, "creem_test_") {
+			return Config{}, errors.New("CREEM_API_KEY cannot use the creem_test_ prefix with the Creem production API")
+		}
 	}
 	if len(cfg.EncryptionKey) != 32 {
 		return Config{}, errors.New("DSTACK_ENCRYPTION_KEY must contain exactly 32 bytes")

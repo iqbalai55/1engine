@@ -16,11 +16,17 @@ type USDNano int64
 type IDR int64
 type MarkupBPS uint32
 type PackageSize uint32
+type PaymentMethod string
 
 const (
 	CreditPerUSD CreditMicros = 1_000_000
 	IDRPerCredit IDR          = 18_000
 	MaxMarkupBPS MarkupBPS    = 10_000
+)
+
+const (
+	PaymentMidtrans PaymentMethod = "midtrans"
+	PaymentCreem    PaymentMethod = "creem"
 )
 
 var (
@@ -35,6 +41,21 @@ type Package struct {
 	Size    PackageSize
 	Credits CreditMicros
 	Amount  IDR
+}
+
+func (p Package) USDCents() int64 {
+	return int64(p.Size) * 100
+}
+
+func (m PaymentMethod) Valid() bool {
+	return m == PaymentMidtrans || m == PaymentCreem
+}
+
+func (m PaymentMethod) Currency() string {
+	if m == PaymentCreem {
+		return "USD"
+	}
+	return "IDR"
 }
 
 var packages = map[PackageSize]Package{

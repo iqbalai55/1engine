@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"billing-backend/internal/identity"
+	"billing-backend/internal/payments"
 	"billing-backend/internal/providerdashboard"
 	"github.com/gin-gonic/gin"
 )
@@ -449,5 +453,46 @@ func TestProviderDashboardHandlersRejectInvalidServiceInputs(t *testing.T) {
 		if recorder.Code != http.StatusBadRequest {
 			t.Errorf("%s status = %d, want 400: %s", tc.path, recorder.Code, recorder.Body.String())
 		}
+	}
+}
+
+func TestCreemNotificationVerifiesSignatureAndIgnoresOtherEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "creem-webhook-secret"
+	service := &payments.Service{Creem: payments.CreemClient{Config: payments.CreemConfig{WebhookSecret: secret}}}
+	router := (&Server{Payments: service}).Router()
+	raw := `{"eventType":"checkout.created"}`
+	signature := func(body string) string {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(body))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	request := func(body, sig string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/payments/creem/notification", strings.NewReader(body))
+		if sig != "" {
+			req.Header.Set("creem-signature", sig)
+		}
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+	if recorder := request(raw, ""); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("missing signature status = %d, want 401", recorder.Code)
+	}
+	if recorder := request(raw, "bad-signature"); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid signature status = %d, want 401", recorder.Code)
+	}
+	if recorder := request(raw, signature(raw)); recorder.Code != http.StatusOK || recorder.Body.String() != `{"status":"ok"}` {
+		t.Fatalf("ignored event response = %d %q, want 200 and ok", recorder.Code, recorder.Body.String())
+	}
+	malformed := `{`
+	if recorder := request(malformed, signature(malformed)); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("invalid payload status = %d, want 400", recorder.Code)
+	}
+	unavailable := (&Server{}).Router()
+	recorder := httptest.NewRecorder()
+	unavailable.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/payments/creem/notification", strings.NewReader(raw)))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing payment service status = %d, want 503", recorder.Code)
 	}
 }
