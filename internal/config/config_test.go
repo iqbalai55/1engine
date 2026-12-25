@@ -9,6 +9,11 @@ import (
 // publishes all of them, so a case never inherits a value from the ambient
 // process environment.
 var loadEnvNames = []string{
+	"CREEM_API_KEY",
+	"CREEM_API_URL",
+	"CREEM_SUCCESS_URL",
+	"CREEM_TOPUP_PRODUCT_ID",
+	"CREEM_WEBHOOK_SECRET",
 	"DATABASE_URL",
 	"DSTACK_ADMIN_TOKEN",
 	"DSTACK_CUSTOMER_TOKEN_MODE",
@@ -32,6 +37,11 @@ var loadEnvNames = []string{
 // setting is left unset so Load applies its own default.
 func baseEnv() map[string]string {
 	return map[string]string{
+		"CREEM_API_KEY":              "",
+		"CREEM_API_URL":              "",
+		"CREEM_SUCCESS_URL":          "",
+		"CREEM_TOPUP_PRODUCT_ID":     "",
+		"CREEM_WEBHOOK_SECRET":       "",
 		"DATABASE_URL":               "postgres://billing:billing@localhost:5432/billing",
 		"DSTACK_ADMIN_TOKEN":         "dstack-admin-token",
 		"DSTACK_CUSTOMER_TOKEN_MODE": "admin_refresh",
@@ -87,6 +97,37 @@ func TestLoadAcceptsCompleteEnvironment(t *testing.T) {
 				wantString(t, cfg.MidtransEnvironment, "sandbox", "MidtransEnvironment")
 				wantString(t, cfg.MidtransBaseURL, "https://app.sandbox.midtrans.com", "MidtransBaseURL")
 				wantString(t, cfg.MidtransStatusURL, "https://api.sandbox.midtrans.com", "MidtransStatusURL")
+				wantString(t, cfg.CreemAPIURL, "", "CreemAPIURL")
+				wantString(t, cfg.CreemSuccessURL, "", "CreemSuccessURL")
+			},
+		},
+		{
+			name: "loads a test creem configuration",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_test_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_API_URL":          "https://test-api.creem.io",
+				"CREEM_SUCCESS_URL":      "https://app.example.com/paid?payment=success",
+			},
+			check: func(t *testing.T, cfg Config) {
+				wantString(t, cfg.CreemAPIKey, "creem_test_key", "CreemAPIKey")
+				wantString(t, cfg.CreemWebhookSecret, "creem-webhook-secret", "CreemWebhookSecret")
+				wantString(t, cfg.CreemProductID, "prod_123", "CreemProductID")
+				wantString(t, cfg.CreemAPIURL, "https://test-api.creem.io", "CreemAPIURL")
+				wantString(t, cfg.CreemSuccessURL, "https://app.example.com/paid?payment=success", "CreemSuccessURL")
+			},
+		},
+		{
+			name: "defaults creem production endpoints and success url",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_live_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+			},
+			check: func(t *testing.T, cfg Config) {
+				wantString(t, cfg.CreemAPIURL, "https://api.creem.io", "CreemAPIURL")
+				wantString(t, cfg.CreemSuccessURL, "https://app.example.com/dashboard/user/billing?payment=success", "CreemSuccessURL")
 			},
 		},
 		{
@@ -336,6 +377,88 @@ func TestLoadRejectsInvalidEnvironment(t *testing.T) {
 			name:      "midtrans status url must use https",
 			overrides: map[string]string{"MIDTRANS_STATUS_URL": "http://status.example.com"},
 			wantError: "MIDTRANS_STATUS_URL must be an HTTPS URL",
+		},
+		{
+			name:      "any creem setting requires an api key",
+			overrides: map[string]string{"CREEM_SUCCESS_URL": "https://app.example.com/paid"},
+			wantError: "CREEM_API_KEY is required",
+		},
+		{
+			name: "creem webhook secret is required when enabled",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_test_key",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_API_URL":          "https://test-api.creem.io",
+			},
+			wantError: "CREEM_WEBHOOK_SECRET is required",
+		},
+		{
+			name: "creem product id is required when enabled",
+			overrides: map[string]string{
+				"CREEM_API_KEY":        "creem_test_key",
+				"CREEM_WEBHOOK_SECRET": "creem-webhook-secret",
+				"CREEM_API_URL":        "https://test-api.creem.io",
+			},
+			wantError: "CREEM_TOPUP_PRODUCT_ID is required",
+		},
+		{
+			name: "creem api url must use https",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_test_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_API_URL":          "http://test-api.creem.io",
+			},
+			wantError: "CREEM_API_URL must be an HTTPS URL",
+		},
+		{
+			name: "creem api url must not carry credentials",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_live_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_API_URL":          "https://user:pass@api.creem.io",
+			},
+			wantError: "CREEM_API_URL must be an HTTPS URL",
+		},
+		{
+			name: "creem success url must use https",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_live_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_SUCCESS_URL":      "http://app.example.com/paid",
+			},
+			wantError: "CREEM_SUCCESS_URL must be an HTTPS URL",
+		},
+		{
+			name: "creem success url must be absolute",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_live_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_SUCCESS_URL":      "/dashboard/user/billing",
+			},
+			wantError: "CREEM_SUCCESS_URL must be an HTTPS URL",
+		},
+		{
+			name: "creem test endpoint requires a test key",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_live_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+				"CREEM_API_URL":          "https://test-api.creem.io",
+			},
+			wantError: "CREEM_API_KEY must use the creem_test_ prefix for the Creem test API",
+		},
+		{
+			name: "creem production endpoint rejects a test key",
+			overrides: map[string]string{
+				"CREEM_API_KEY":          "creem_test_key",
+				"CREEM_WEBHOOK_SECRET":   "creem-webhook-secret",
+				"CREEM_TOPUP_PRODUCT_ID": "prod_123",
+			},
+			wantError: "CREEM_API_KEY cannot use the creem_test_ prefix with the Creem production API",
 		},
 	}
 

@@ -147,6 +147,7 @@ func (s *Server) Router() *gin.Engine {
 	provider.GET("/price", s.getPrice)
 	provider.PUT("/price", s.setPrice)
 	v1.POST("/payments/midtrans/notification", s.notification)
+	v1.POST("/payments/creem/notification", s.creemNotification)
 	proxyAPI := v1.Group("/api", s.authenticateCustomer(), s.rateLimitBy("proxy", 300, time.Minute, tenantKey))
 	proxyAPI.Any("/*path", s.proxyDStack)
 	return r
@@ -677,7 +678,9 @@ func (s *Server) runSSH(c *gin.Context) {
 
 func (s *Server) createPurchase(c *gin.Context) {
 	var req struct {
-		Package domain.PackageSize `json:"package_credits"`
+		Package       domain.PackageSize `json:"package_credits"`
+		AmountIDR     domain.IDR         `json:"amount_idr"`
+		PaymentMethod string             `json:"payment_method"`
 	}
 	if err := decode(c, &req); err != nil {
 		respondError(c, 400, errors.New("invalid request body"))
@@ -688,9 +691,30 @@ func (s *Server) createPurchase(c *gin.Context) {
 		respondError(c, http.StatusForbidden, errors.New("provider account has no customer tenant"))
 		return
 	}
-	purchase, err := s.Payments.Create(c, p.TenantID, req.Package)
+	if req.Package != 0 && req.AmountIDR != 0 {
+		respondError(c, http.StatusBadRequest, errors.New("provide either package_credits or amount_idr"))
+		return
+	}
+	method := domain.PaymentMethod(req.PaymentMethod)
+	if req.PaymentMethod == "" {
+		method = domain.PaymentMidtrans
+	}
+	var purchase payments.PurchaseView
+	var err error
+	if req.AmountIDR != 0 {
+		purchase, err = s.Payments.CreateCustomWithMethod(c, p.TenantID, req.AmountIDR, method)
+	} else {
+		purchase, err = s.Payments.CreateWithMethod(c, p.TenantID, req.Package, method)
+	}
 	if err != nil {
-		respondError(c, 502, err)
+		switch {
+		case errors.Is(err, payments.ErrUnsupportedPaymentMethod), errors.Is(err, domain.ErrInvalidPackage), errors.Is(err, domain.ErrInvalidAmount):
+			respondError(c, http.StatusBadRequest, err)
+		case errors.Is(err, payments.ErrPaymentNotConfigured):
+			respondError(c, http.StatusServiceUnavailable, err)
+		default:
+			respondError(c, http.StatusBadGateway, errors.New("payment checkout failed"))
+		}
 		return
 	}
 	c.JSON(201, purchase)
@@ -720,6 +744,36 @@ func (s *Server) notification(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"status": "ok"})
+}
+
+func (s *Server) creemNotification(c *gin.Context) {
+	if s.Payments == nil {
+		respondError(c, http.StatusServiceUnavailable, errors.New("payments are unavailable"))
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, errors.New("invalid notification"))
+		return
+	}
+	if err = s.Payments.ObserveCreemNotification(c, raw, c.GetHeader("creem-signature")); err != nil {
+		switch {
+		case errors.Is(err, payments.ErrCreemInvalidSignature):
+			respondError(c, http.StatusUnauthorized, err)
+		case errors.Is(err, payments.ErrCreemInvalidPayload),
+			errors.Is(err, payments.ErrCreemPaymentNotCompleted),
+			errors.Is(err, payments.ErrCreemCheckoutMismatch),
+			errors.Is(err, payments.ErrCreemCurrencyMismatch),
+			errors.Is(err, payments.ErrCreemAmountMismatch):
+			respondError(c, http.StatusBadRequest, err)
+		case errors.Is(err, payments.ErrCreemPurchaseNotFound):
+			respondError(c, http.StatusNotFound, err)
+		default:
+			respondError(c, http.StatusInternalServerError, errors.New("could not process Creem notification"))
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 func (s *Server) proxyDStack(c *gin.Context) {
